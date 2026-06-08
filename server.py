@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import dataclass
+from pathlib import Path
 from asyncua import Server, ua
 
 
@@ -37,7 +38,9 @@ def clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
-def normalize_thresholds(low_threshold: float, high_threshold: float) -> tuple[float, float]:
+def normalize_thresholds(
+    low_threshold: float, high_threshold: float
+) -> tuple[float, float]:
     """Ensure low threshold is always below high threshold."""
     # if low_threshold >= high_threshold:
     #     return low_threshold, low_threshold + 1.0
@@ -117,8 +120,20 @@ async def main():
     server = Server()
     await server.init()
 
+    cert = str(Path("server_cert.pem").expanduser())
+    key = str(Path("server_key.pem").expanduser())
+
+    # Load server certificate and private key for secure communication
+    await server.load_certificate(cert)
+    await server.load_private_key(key)
+
+    server.set_security_policy([ua.SecurityPolicyType.Basic256Sha256_Sign])
+
     # 2) Bind endpoint where OPC UA clients connect.
     server.set_endpoint("opc.tcp://localhost:4840/psx/")
+
+    # Important: publish at least one token policy
+    server.set_identity_tokens([ua.AnonymousIdentityToken])
 
     # Define namespace for WaterTask model.
     uri = "http://powerspex.com/psx"
@@ -221,6 +236,7 @@ async def main():
                 f"Status={next_state.status}"
             )
             await asyncio.sleep(cfg.cycle_seconds)
+
 
 if __name__ == "__main__":
     asyncio.run(main())
