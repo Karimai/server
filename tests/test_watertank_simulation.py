@@ -14,26 +14,26 @@ import matplotlib.pyplot as plt
 # Make project root importable when running `pytest` from this workspace.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from server import WaterTaskConfig, WaterTaskState, compute_next_state
+from server import WaterTankConfig, WaterTankState, compute_next_state
 
 
 def _resolve_output_file() -> Path:
     """Return a stable output file path for plot artifacts."""
     plot_dir = Path(os.getenv("PLOT_DIR", "artifacts/plots"))
     plot_dir.mkdir(parents=True, exist_ok=True)
-    return plot_dir / "watertask_simulation_plot.png"
+    return plot_dir / "watertank_simulation_plot.png"
 
 
-def test_watertask_simulation_with_plot(tmp_path: Path):
+def test_watertank_simulation_with_plot(tmp_path: Path):
     """
     Tutorial-style integration test:
     - Simulate many cycles with constant outflow.
     - Assert model safety constraints.
     - Save a plot so behavior can be visually inspected.
     """
-    cfg = WaterTaskConfig()
+    cfg = WaterTankConfig()
 
-    state = WaterTaskState(
+    state = WaterTankState(
         tank_level=40.0,
         input_valve_open=False,
         input_flow_rate=5.0,
@@ -73,7 +73,7 @@ def test_watertask_simulation_with_plot(tmp_path: Path):
     ax1.axhline(state.low_level_threshold, linestyle="--", label="Low Threshold")
     ax1.axhline(state.high_level_threshold, linestyle="--", label="High Threshold")
     ax1.set_ylabel("Tank Level (%)")
-    ax1.set_title("WaterTask Simulation: Tank Level and Valve Control")
+    ax1.set_title("WaterTank Simulation: Tank Level and Valve Control")
     ax1.grid(True, alpha=0.3)
     ax1.legend()
 

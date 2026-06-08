@@ -1,6 +1,6 @@
-# WaterTask OPC UA Tutorial
+# WaterTank OPC UA Tutorial
 
-This tutorial explains how the WaterTask model works in `server.py`.
+This tutorial explains how the WaterTank model works in `server.py`.
 
 ## 1) What We Are Modeling
 
@@ -19,7 +19,7 @@ This "keep previous state" behavior is called **hysteresis**. It prevents rapid 
 
 ## 2) OPC UA Variables Exposed
 
-The model creates these variables under object `WaterTask`:
+The model creates these variables under object `WaterTank`:
 - `TankLevel` (Double): current tank level percentage [0..100]
 - `InputValveOpen` (Boolean): input valve status
 - `InputFlowRate` (Double): configured input water speed

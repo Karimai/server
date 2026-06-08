@@ -1,6 +1,9 @@
 import asyncio
-from dataclasses import dataclass
-from asyncua import Server, ua
+import json
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+
+import aiomqtt
 
 
 # ------------------------------
@@ -11,7 +14,7 @@ from asyncua import Server, ua
 
 
 @dataclass
-class WaterTaskState:
+class WaterTankState:
     """Current process values for one simulation step."""
 
     tank_level: float
@@ -24,7 +27,7 @@ class WaterTaskState:
 
 
 @dataclass
-class WaterTaskConfig:
+class WaterTankConfig:
     """General simulation limits and timing."""
 
     min_level: float = 0.0
@@ -35,13 +38,6 @@ class WaterTaskConfig:
 def clamp(value: float, low: float, high: float) -> float:
     """Keep a number inside [low, high]."""
     return max(low, min(high, value))
-
-
-def normalize_thresholds(low_threshold: float, high_threshold: float) -> tuple[float, float]:
-    """Ensure low threshold is always below high threshold."""
-    # if low_threshold >= high_threshold:
-    #     return low_threshold, low_threshold + 1.0
-    return low_threshold, high_threshold
 
 
 def decide_input_valve(
@@ -63,20 +59,16 @@ def decide_input_valve(
     return current_valve_state
 
 
-def compute_next_state(
-    state: WaterTaskState,
-    cfg: WaterTaskConfig,
-) -> WaterTaskState:
+async def compute_next_state(
+    state: WaterTankState,
+    cfg: WaterTankConfig,
+) -> WaterTankState:
     """Compute one simulation step for the water task model."""
-    low_thr, high_thr = normalize_thresholds(
-        state.low_level_threshold,
-        state.high_level_threshold,
-    )
 
     valve_open = decide_input_valve(
         level=state.tank_level,
-        low_threshold=low_thr,
-        high_threshold=high_thr,
+        low_threshold=state.low_level_threshold,
+        high_threshold=state.high_level_threshold,
         current_valve_state=state.input_valve_open,
     )
 
@@ -93,134 +85,96 @@ def compute_next_state(
     # Re-check valve after update so status matches final level.
     valve_open = decide_input_valve(
         level=next_level,
-        low_threshold=low_thr,
-        high_threshold=high_thr,
+        low_threshold=state.low_level_threshold,
+        high_threshold=state.high_level_threshold,
         current_valve_state=valve_open,
     )
 
+    await asyncio.sleep(10)  # Yield control to allow command processing between steps
+    
     phase = "FILLING" if valve_open else "CONSUMING"
     next_status = f"{phase} | in={inflow:.2f} out={outflow:.2f}"
 
-    return WaterTaskState(
+    return WaterTankState(
         tank_level=round(next_level, 2),
         input_valve_open=valve_open,
         input_flow_rate=max(0.0, state.input_flow_rate),
         output_flow_rate=outflow,
-        low_level_threshold=low_thr,
-        high_level_threshold=high_thr,
+        low_level_threshold=state.low_level_threshold,
+        high_level_threshold=state.high_level_threshold,
         status=next_status,
     )
 
 
-async def main():
-    # 1) Create and initialize OPC UA server runtime.
-    server = Server()
-    await server.init()
+BROKER_HOST = "localhost"
+BROKER_PORT = 1883
+TOPIC_STATE = "psx/watertank/state"
+TOPIC_CMD_WILDCARD = "psx/watertank/cmd/#"
 
-    # 2) Bind endpoint where OPC UA clients connect.
-    server.set_endpoint("opc.tcp://localhost:4840/psx/")
+_CMD_PARAMS = {
+    "input_flow_rate",
+    "output_flow_rate",
+    "low_level_threshold",
+    "high_level_threshold",
+}
 
-    # Define namespace for WaterTask model.
-    uri = "http://powerspex.com/psx"
-    idx = await server.register_namespace(uri)
 
-    # Create a meaningful process model: WaterTask.
-    objects = server.nodes.objects
-    model = await objects.add_object(idx, "WaterTask")
-
-    # 3) Create OPC UA variables representing process state.
-    # We initialize with a partially filled tank.
-    tank_level = await model.add_variable(
-        idx,
-        "TankLevel",
-        40.0,
-        varianttype=ua.VariantType.Double,
-    )
-    input_valve_open = await model.add_variable(
-        idx,
-        "InputValveOpen",
-        False,
-        varianttype=ua.VariantType.Boolean,
-    )
-    input_flow_rate = await model.add_variable(
-        idx,
-        "InputFlowRate",
-        5.0,
-        varianttype=ua.VariantType.Double,
-    )
-    output_flow_rate = await model.add_variable(
-        idx,
-        "OutputFlowRate",
-        2.0,
-        varianttype=ua.VariantType.Double,
-    )
-    low_level_threshold = await model.add_variable(
-        idx,
-        "LowLevelThreshold",
-        30.0,
-        varianttype=ua.VariantType.Double,
-    )
-    high_level_threshold = await model.add_variable(
-        idx,
-        "HighLevelThreshold",
-        80.0,
-        varianttype=ua.VariantType.Double,
-    )
-    status = await model.add_variable(
-        idx,
-        "Status",
-        "IDLE",
-        varianttype=ua.VariantType.String,
+async def main() -> None:
+    cfg = WaterTankConfig()
+    state = WaterTankState(
+        tank_level=40.0,
+        input_valve_open=False,
+        input_flow_rate=5.0,
+        output_flow_rate=2.0,
+        low_level_threshold=30.0,
+        high_level_threshold=80.0,
+        status="IDLE",
     )
 
-    # 4) Allow clients to tune selected parameters while server is running.
-    # We keep process outputs read-only to avoid inconsistent states.
-    await input_flow_rate.set_writable()
-    await output_flow_rate.set_writable()
-    await low_level_threshold.set_writable()
-    await high_level_threshold.set_writable()
+    async with aiomqtt.Client(BROKER_HOST, port=BROKER_PORT) as client:
+        await client.subscribe(TOPIC_CMD_WILDCARD, qos=1)
+        print(f"MQTT server connected  broker={BROKER_HOST}:{BROKER_PORT}")
+        print(f"Publishing state  -> {TOPIC_STATE}")
+        print(f"Listening commands <- {TOPIC_CMD_WILDCARD}")
 
-    cfg = WaterTaskConfig()
+        async def simulation_loop() -> None:
+            nonlocal state
+            while True:
+                state = await compute_next_state(state, cfg)
+                msg = json.dumps(
+                    {**asdict(state), "timestamp": datetime.now(timezone.utc).isoformat()}
+                )
+                await client.publish(TOPIC_STATE, msg, qos=0, retain=True)
+                print(
+                    "[SERVER] "
+                    f"TankLevel={state.tank_level:.2f}% "
+                    f"ValveOpen={state.input_valve_open} "
+                    f"In={state.input_flow_rate if state.input_valve_open else 0.0:.2f} "
+                    f"Out={state.output_flow_rate:.2f} "
+                    f"Status={state.status}"
+                )
+                await asyncio.sleep(cfg.cycle_seconds)
 
-    print("OPC UA Server started at opc.tcp://localhost:4840/psx/")
-    print("WaterTask model initialized")
+        async def command_listener() -> None:
+            nonlocal state
+            async for message in client.messages:  # an asyncronous iterator of incoming messages
+                field = str(message.topic).split("/")[-1]
+                if field not in _CMD_PARAMS:
+                    continue
+                try:
+                    value = float(message.payload)
+                    state = WaterTankState(**{**asdict(state), field: value})
+                    print(f"[CMD] {field} = {value}")
+                except (ValueError, TypeError):
+                    print(f"[CMD] Invalid payload for {field}: {message.payload!r}")
 
-    # 5) Main simulation loop:
-    # - Read tunable values from OPC UA nodes
-    # - Compute next process state
-    # - Publish updated values back to OPC UA nodes
-    async with server:
-        while True:
-            current_state = WaterTaskState(
-                tank_level=float(await tank_level.read_value()),
-                input_valve_open=bool(await input_valve_open.read_value()),
-                input_flow_rate=float(await input_flow_rate.read_value()),
-                output_flow_rate=float(await output_flow_rate.read_value()),
-                low_level_threshold=float(await low_level_threshold.read_value()),
-                high_level_threshold=float(await high_level_threshold.read_value()),
-                status=str(await status.read_value()),
-            )
+        # In Python 3.11+, TaskGroup is the recommended way to run tasks
+        # concurrently. It ensures that if one task fails, all other tasks
+        # in the group are automatically cancelled.
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(simulation_loop())
+            tg.create_task(command_listener())
 
-            next_state = compute_next_state(current_state, cfg=cfg)
-
-            # Keep OPC UA nodes aligned with validated threshold values.
-            await low_level_threshold.write_value(next_state.low_level_threshold)
-            await high_level_threshold.write_value(next_state.high_level_threshold)
-
-            await input_valve_open.write_value(next_state.input_valve_open)
-            await output_flow_rate.write_value(next_state.output_flow_rate)
-            await tank_level.write_value(next_state.tank_level)
-            await status.write_value(next_state.status)
-
-            print(
-                "[SERVER] "
-                f"TankLevel={next_state.tank_level:.2f}% "
-                f"ValveOpen={next_state.input_valve_open} "
-                f"In={next_state.input_flow_rate if next_state.input_valve_open else 0.0:.2f} "
-                f"Out={next_state.output_flow_rate:.2f} "
-                f"Status={next_state.status}"
-            )
-            await asyncio.sleep(cfg.cycle_seconds)
 
 if __name__ == "__main__":
     asyncio.run(main())
