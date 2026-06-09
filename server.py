@@ -1,4 +1,5 @@
 import asyncio
+import random
 from dataclasses import dataclass
 from pathlib import Path
 from asyncua import Server, ua
@@ -115,25 +116,32 @@ def compute_next_state(
     )
 
 
+def maybe_create_learning_fault() -> str | None:
+    """
+    20% probability to inject a tutorial fault.
+    Returns one of: NO_INFLOW, NO_OUTFLOW, WRONG_LEVEL, or None.
+    """
+    if random.random() >= 0.15:
+        return None
+    return random.choice(["NO_INFLOW", "NO_OUTFLOW", "WRONG_LEVEL"])
+
+
 async def main():
     # 1) Create and initialize OPC UA server runtime.
     server = Server()
     await server.init()
 
-    cert = str(Path("server_cert.pem").expanduser())
-    key = str(Path("server_key.pem").expanduser())
+    # cert = str(Path("server_cert.pem").expanduser())
+    # key = str(Path("server_key.pem").expanduser())
 
-    # Load server certificate and private key for secure communication
-    await server.load_certificate(cert)
-    await server.load_private_key(key)
+    # # Load server certificate and private key for secure communication
+    # await server.load_certificate(cert)
+    # await server.load_private_key(key)
 
-    server.set_security_policy([ua.SecurityPolicyType.Basic256Sha256_Sign])
+    # server.set_security_policy([ua.SecurityPolicyType.Basic256Sha256_Sign])
 
     # 2) Bind endpoint where OPC UA clients connect.
     server.set_endpoint("opc.tcp://localhost:4840/psx/")
-
-    # Important: publish at least one token policy
-    server.set_identity_tokens([ua.AnonymousIdentityToken])
 
     # Define namespace for WaterTask model.
     uri = "http://powerspex.com/psx"
@@ -142,6 +150,9 @@ async def main():
     # Create a meaningful process model: WaterTask.
     objects = server.nodes.objects
     model = await objects.add_object(idx, "WaterTask")
+    # UaExpert event subscriptions require notifier bits on source/parent nodes.
+    await objects.set_event_notifier([ua.EventNotifier.SubscribeToEvents])
+    # await model.set_event_notifier([ua.EventNotifier.SubscribeToEvents])
 
     # 3) Create OPC UA variables representing process state.
     # We initialize with a partially filled tank.
@@ -196,6 +207,15 @@ async def main():
     await high_level_threshold.set_writable()
 
     cfg = WaterTaskConfig()
+    # Creating a custom event: Approach 1
+    # The custom event object automatically will have members from its parent (BaseEventType)
+    etype = await server.create_custom_event_type(
+        idx,
+        "MyFirstEvent",
+        ua.ObjectIds.BaseEventType,
+        [("MyNumericProperty", ua.VariantType.Float), ("MyStringProperty", ua.VariantType.String)],
+    )
+    myevgen = await server.get_event_generator(etype, model)
 
     print("OPC UA Server started at opc.tcp://localhost:4840/psx/")
     print("WaterTask model initialized")
@@ -206,6 +226,8 @@ async def main():
     # - Publish updated values back to OPC UA nodes
     async with server:
         while True:
+            injected_fault = maybe_create_learning_fault()
+
             current_state = WaterTaskState(
                 tank_level=float(await tank_level.read_value()),
                 input_valve_open=bool(await input_valve_open.read_value()),
@@ -217,6 +239,21 @@ async def main():
             )
 
             next_state = compute_next_state(current_state, cfg=cfg)
+
+            count = random.randint(1, 100)  # Just a random number to show in the event.
+            if injected_fault is not None:
+                myevgen.event.Message = ua.LocalizedText(f"{injected_fault} -> {count}")
+                myevgen.event.Severity = count
+                myevgen.event.MyNumericProperty = count
+                myevgen.event.MyStringProperty = f"Property {count}"
+                await myevgen.trigger()
+                print(
+                    "[SERVER] Event triggered "
+                    f"Message=MyFirstEvent {count} "
+                    f"Severity={count} "
+                    f"MyNumericProperty={count} "
+                    f"MyStringProperty=Property {count}"
+                )
 
             # Keep OPC UA nodes aligned with validated threshold values.
             await low_level_threshold.write_value(next_state.low_level_threshold)
